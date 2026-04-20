@@ -1,0 +1,346 @@
+R
+
+library(Seurat)
+library(ggplot2)
+library(dplyr)
+library(ggforce)
+library(patchwork)
+
+select  <- dplyr::select
+filter  <- dplyr::filter
+rename  <- dplyr::rename
+count   <- dplyr::count
+mutate  <- dplyr::mutate
+arrange <- dplyr::arrange
+
+CIRCLE_SCALE <- 0.08
+ARROW_SIZE   <- 0.22   
+CLUSTER_COL  <- "celltype.rna"
+
+get_cluster_colors <- function(seurat_obj, cluster_col = CLUSTER_COL) {
+  
+  p  <- DimPlot(seurat_obj, group.by = "seurat_clusters")
+  gb <- ggplot_build(p)
+p  
+  color_df <- gb$data[[1]] %>%
+    dplyr::select(colour, group) %>%
+    distinct()
+  
+  sc_levels        <- levels(factor(seurat_obj@meta.data$seurat_clusters))
+  color_df$cluster <- sc_levels[color_df$group]
+  sc_color_map     <- setNames(color_df$colour, color_df$cluster)
+
+  meta <- seurat_obj@meta.data %>%
+    dplyr::select(all_of(cluster_col), seurat_clusters) %>%
+    group_by(.data[[cluster_col]]) %>%
+    summarise(
+      majority_sc = names(which.max(table(seurat_clusters))),
+      .groups = "drop"
+    )
+  
+  color_map <- setNames(
+    sc_color_map[as.character(meta$majority_sc)],
+    meta[[cluster_col]]
+  )
+  
+  return(color_map)
+}
+
+doublekd <- readRDS()
+h2       <- readRDS()
+h3       <- readRDS()
+
+
+subset_condition <- function(integrated_obj, condition_name,
+                             umap_name, cluster_col = CLUSTER_COL,
+                             keep_assays = c("RNA", "SCT", "integrated")) {
+  DefaultAssay(integrated_obj) <- "RNA"
+  assays_present <- keep_assays[keep_assays %in% names(integrated_obj@assays)]
+  
+  slim <- DietSeurat(
+    integrated_obj,
+    assays    = assays_present,
+    dimreducs = umap_name,
+    graphs    = "integrated_snn"
+  )
+  
+  cells_keep <- colnames(slim)[slim@meta.data$orig.ident == condition_name]
+  if (length(cells_keep) == 0)
+    stop("No cells found for condition: ", condition_name)
+  
+  sub <- slim[, cells_keep]
+  
+  umap_coords <- slim@reductions[[umap_name]]@cell.embeddings
+  sub_coords  <- umap_coords[colnames(sub), , drop = FALSE]
+  
+  sub@reductions[["umap"]] <- CreateDimReducObject(
+    embeddings = sub_coords,
+    key        = "UMAP_",
+    assay      = DefaultAssay(sub)
+  )
+  
+  snn_full <- slim@graphs[["integrated_snn"]]
+  cell_idx <- which(colnames(slim) %in% colnames(sub))
+  snn_sub  <- snn_full[cell_idx, cell_idx]
+  sub@graphs[["integrated_snn"]] <- as.Graph(snn_sub)
+  
+  return(sub)
+}
+
+
+doublekd_ctrl <- subset_condition(doublekd, "Control",  umap_name = "umap.rna.hh")
+doublekd_kd   <- subset_condition(doublekd, "HH KD",    umap_name = "umap.rna.hh")
+
+h2_ctrl       <- subset_condition(h2,       "Control",  umap_name = "umap.rna.h2")
+h2_kd         <- subset_condition(h2,       "H2A.Z KD", umap_name = "umap.rna.h2")
+
+h3_ctrl       <- subset_condition(h3,       "Control",  umap_name = "umap.rna.h3")
+h3_kd         <- subset_condition(h3,       "H3.3 KD",  umap_name = "umap.rna.h3")
+
+
+LINEAGE_EDGES <- c(
+  "mesenchymal -> twist 1a+ NCC",
+  "twist 1a+ NCC -> foxd3+ NCC",
+  "foxd3+ NCC -> pigment progenitor",
+  "pigment progenitor -> melanoblast",
+  "pigment progenitor -> MX+",
+  "pigment progenitor -> MI+",
+  "twist 1a+ NCC -> unknown",
+  "unknown -> otic",
+  "unknown -> immature neurons",
+  "unknown -> glial/neural",
+  "glial/neural -> neuronal",
+  "unknown -> skeletal muscle progenitor"
+)
+
+
+parse_edges <- function(edge_vec) {
+  if (length(edge_vec) == 0) {
+    message("  No edges defined — circles will be drawn without connections.")
+    return(data.frame(from = character(0), to = character(0),
+                      stringsAsFactors = FALSE))
+  }
+  
+  parts <- strsplit(edge_vec, " -> ")
+  valid <- sapply(parts, length) == 2
+  if (!all(valid)) {
+    bad <- edge_vec[!valid]
+    stop("Malformed edge entries (must be 'A -> B'):\n",
+         paste(bad, collapse = "\n"))
+  }
+  
+  data.frame(
+    from = sapply(parts, `[`, 1),
+    to   = sapply(parts, `[`, 2),
+    stringsAsFactors = FALSE
+  )
+}
+
+get_cluster_centroids <- function(seurat_obj, cluster_col = "cell_type") {
+  umap_coords         <- as.data.frame(seurat_obj@reductions$umap@cell.embeddings)
+  umap_coords$cluster <- seurat_obj@meta.data[[cluster_col]]
+  
+  umap_cols <- colnames(umap_coords)[colnames(umap_coords) != "cluster"]
+  col_x     <- umap_cols[1]
+  col_y     <- umap_cols[2]
+  
+  centroids <- umap_coords %>%
+    group_by(cluster) %>%
+    summarise(
+      x       = mean(.data[[col_x]]),
+      y       = mean(.data[[col_y]]),
+      n_cells = n(),
+      .groups = "drop"
+    )
+  
+  max_r            <- CIRCLE_SCALE * diff(range(umap_coords[[col_x]]))
+  centroids$radius <- max_r * sqrt(centroids$n_cells) / sqrt(max(centroids$n_cells))
+  
+  return(centroids)
+}
+
+trim_to_perimeter <- function(edge_df, extra_gap = 0.12) {
+
+  edge_df %>%
+    mutate(
+      dx   = x2 - x1,
+      dy   = y2 - y1,
+      dist = sqrt(dx^2 + dy^2),
+      xs   = x1 + r1 * dx / dist,
+      ys   = y1 + r1 * dy / dist,
+      xe   = x2 - (r2 + extra_gap) * dx / dist,
+      ye   = y2 - (r2 + extra_gap) * dy / dist
+    )
+}
+
+plot_topology_panel <- function(centroids, edges, color_map, title) {
+  
+has_edges <- nrow(edges) > 0
+ 
+if (has_edges) {
+    missing_from <- setdiff(edges$from, centroids$cluster)
+    missing_to   <- setdiff(edges$to,   centroids$cluster)
+    missing_all  <- union(missing_from, missing_to)
+    
+if (length(missing_all) > 0) {
+      warning("invalid",
+              paste(missing_all, collapse = "\n  "))
+      edges <- edges[!(edges$from %in% missing_all | edges$to %in% missing_all), ]
+    }
+  }
+  
+text_colors <- rep("#1a1a1a", nrow(centroids))
+  
+p <- ggplot()
+  
+  if (has_edges && nrow(edges) > 0) {
+    edge_coords <- edges %>%
+      left_join(centroids %>% dplyr::select(cluster, x, y, radius),
+                by = c("from" = "cluster")) %>%
+      dplyr::rename(x1 = x, y1 = y, r1 = radius) %>%
+      left_join(centroids %>% dplyr::select(cluster, x, y, radius),
+                by = c("to" = "cluster")) %>%
+      dplyr::rename(x2 = x, y2 = y, r2 = radius) %>%
+      trim_to_perimeter()
+    
+    p <- p +
+      geom_segment(
+        data        = edge_coords,
+        aes(x = xs, y = ys, xend = xe, yend = ye),
+        color       = "#2a2a2a",
+        linewidth   = 1.0,
+        alpha       = 0.7,
+        lineend     = "butt",
+        arrow       = arrow(length = unit(ARROW_SIZE, "cm"),
+                            type = "closed", ends = "last"),
+        show.legend = FALSE
+      )
+  }
+  
+  p +
+    ggforce::geom_circle(
+      data      = centroids,
+      aes(x0 = x, y0 = y, r = radius, fill = cluster),
+      color     = "white",
+      linewidth = 0.6,
+      alpha     = 0.92
+    ) +
+    scale_fill_manual(values = color_map) +
+    geom_text(
+      data       = centroids,
+      aes(x = x, y = y, label = cluster),
+      size       = 2.8,
+      fontface   = "bold",
+      color      = text_colors,
+      lineheight = 0.85
+    ) +
+    geom_text(
+      data  = centroids,
+      aes(x = x, y = y - radius * 0.42, label = paste0("n=", n_cells)),
+      size  = 2.2,
+      color = text_colors,
+      alpha = 0.85
+    ) +
+    coord_fixed() +
+    labs(title = title) +
+    theme_void() +
+    theme(
+      plot.title      = element_text(hjust = 0.5, size = 13,
+                                     face = "bold", margin = margin(b = 8)),
+      legend.position = "none",
+      plot.background = element_rect(fill = "white", color = NA),
+      plot.margin     = margin(15, 15, 15, 15)
+    )
+}
+
+
+
+
+build_manual_panel <- function(seurat_obj,
+                               edges,
+                               condition_label,
+                               cluster_col = "cell_type") {
+  
+  message("Processing: ", condition_label)
+  
+  centroids <- get_cluster_centroids(seurat_obj, cluster_col)
+  color_map <- get_cluster_colors(seurat_obj, cluster_col)
+  
+  plot_topology_panel(
+    centroids, edges, color_map,
+    title = paste0(condition_label, "  |  Lineage Topology")
+  )
+}
+
+
+edges <- parse_edges(LINEAGE_EDGES)
+
+message("Edges: ", nrow(edges))
+if (nrow(edges) > 0) print(edges)
+
+p_dk_ctrl <- build_manual_panel(doublekd_ctrl, edges, "Control",   cluster_col = CLUSTER_COL)
+p_dk_kd   <- build_manual_panel(doublekd_kd,   edges, "Double KD", cluster_col = CLUSTER_COL)
+
+p_h2_ctrl <- build_manual_panel(h2_ctrl, edges, "Control",   cluster_col = CLUSTER_COL)
+p_h2_kd   <- build_manual_panel(h2_kd,   edges, "H2A.Z KD", cluster_col = CLUSTER_COL)
+
+p_h3_ctrl <- build_manual_panel(h3_ctrl, edges, "Control",  cluster_col = CLUSTER_COL)
+p_h3_kd   <- build_manual_panel(h3_kd,   edges, "H3.3 KD", cluster_col = CLUSTER_COL)
+
+
+out_dir <- '/Users/vijeyeshwar/CSIR IGIB/Delete'
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+
+ggsave(file.path(out_dir, "topology_manual_DoubleKD_Control.pdf"),
+       plot = p_dk_ctrl, width = 12, height = 10, device = "pdf")
+ggsave(file.path(out_dir, "topology_manual_DoubleKD_KD.pdf"),
+       plot = p_dk_kd,   width = 12, height = 10, device = "pdf")
+
+ggsave(file.path(out_dir, "topology_manual_H2_Control.pdf"),
+       plot = p_h2_ctrl, width = 12, height = 10, device = "pdf")
+ggsave(file.path(out_dir, "topology_manual_H2_KD.pdf"),
+       plot = p_h2_kd,   width = 12, height = 10, device = "pdf")
+
+ggsave(file.path(out_dir, "topology_manual_H3_Control.pdf"),
+       plot = p_h3_ctrl, width = 12, height = 10, device = "pdf")
+ggsave(file.path(out_dir, "topology_manual_H3_KD.pdf"),
+       plot = p_h3_kd,   width = 12, height = 10, device = "pdf")
+
+comp_dk <- p_dk_ctrl + p_dk_kd +
+  plot_annotation(
+    title      = "Lineage Topology: Control vs Double KD",
+    tag_levels = "A",
+    theme      = theme(
+      plot.title      = element_text(hjust = 0.5, size = 16, face = "bold"),
+      plot.background = element_rect(fill = "white", color = NA)
+    )
+  )
+
+comp_h2 <- p_h2_ctrl + p_h2_kd +
+  plot_annotation(
+    title      = "Lineage Topology: Control vs H2A.Z KD",
+    tag_levels = "A",
+    theme      = theme(
+      plot.title      = element_text(hjust = 0.5, size = 16, face = "bold"),
+      plot.background = element_rect(fill = "white", color = NA)
+    )
+  )
+
+comp_h3 <- p_h3_ctrl + p_h3_kd +
+  plot_annotation(
+    title      = "Lineage Topology: Control vs H3.3 KD",
+    tag_levels = "A",
+    theme      = theme(
+      plot.title      = element_text(hjust = 0.5, size = 16, face = "bold"),
+      plot.background = element_rect(fill = "white", color = NA)
+    )
+  )
+
+ggsave(file.path(out_dir, "topology_manual_comparison_DoubleKD.pdf"),
+       plot = comp_dk, width = 22, height = 10, device = "pdf")
+ggsave(file.path(out_dir, "topology_manual_comparison_H2.pdf"),
+       plot = comp_h2, width = 22, height = 10, device = "pdf")
+ggsave(file.path(out_dir, "topology_manual_comparison_H3.pdf"),
+       plot = comp_h3, width = 22, height = 10, device = "pdf")
+
